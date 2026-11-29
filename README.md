@@ -5,6 +5,7 @@
 ![License](https://img.shields.io/badge/License-MIT-10B981)
 
 一款纯绿色单文件、零进程注入的 Windows 任务栏 **Dock 悬浮胶囊美化工具**。保留系统原生材质与交互体验，同时让任务栏空白区域完全透明。
+<img width="2878" height="1798" alt="image" src="https://github.com/user-attachments/assets/717379b0-4871-40b8-a468-1e1d8af7c1a2" />
 
 ---
 
