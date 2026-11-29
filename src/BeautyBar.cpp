@@ -130,7 +130,7 @@ struct TransitionConfig {
     UINT  middleCloseHoldMs = 220; // 关闭中间图标时等待应用下滑消失的停留时长 (ms)
     UINT  middleCloseSlideMs = 250; // 关闭中间图标时两侧向内收缩时长 (ms，与系统位移同步)
     UINT  openTrackDurationMs = 95;  // 打开应用实时跟随过渡时长 (ms)
-    UINT  openExpandDurationMs = 180; // 打开应用第二阶段右侧展开时长 (ms)
+    UINT  openExpandDurationMs = 160; // 打开应用时两侧边界联动时长 (ms)
     float bezierX1 = 0.33f;       // Win11 Fluent 曲线控制点 P1.x（柔和起步不抢跑）
     float bezierY1 = 0.00f;       // Win11 Fluent 曲线控制点 P1.y
     float bezierX2 = 0.15f;       // Win11 Fluent 曲线控制点 P2.x（自然减速落位）
@@ -217,7 +217,6 @@ struct IslandGroupState {
     std::vector<HorizontalSpan> phase2Target;
     float phase2DurationSec = 0.250f;
     bool  hasPhase2         = false;
-    bool  phase2CheckLeft   = false;
 };
 
 struct TaskbarCache {
@@ -533,7 +532,7 @@ public:
         }
     }
 
-    // 严格按 Windows 系统时间轴与 Fluent cubic-bezier(0.1, 0.9, 0.2, 1.0) 驱动动画
+    // 按实际经过的时间与配置的 Fluent 缓动曲线驱动动画
     void OnAnimationTick() {
         if (!m_enabled) {
             StopAnimationTimer();
@@ -806,7 +805,7 @@ private:
                 const int curW = newR - newL;
                 // 关闭两段式进行中或关闭后 500ms 锁定窗口内，禁止将中间图标补位毛刺（如 [1013,1896]）误判为打开应用
                 const bool inCloseLock =
-                    (grp.hasPhase2 && !grp.phase2CheckLeft) ||
+                    grp.hasPhase2 ||
                     (grp.lastMoveDir < 0 && (now - grp.lastMoveTickMs < g_config.reversalLockWindowMs));
                 const bool isOpeningMove = !inCloseLock && (
                     ((curW > refW + 2) && (newR > refR + 2)) ||
@@ -849,7 +848,6 @@ private:
                     }
                     grp.phase2Target = newSpans;
                     grp.hasPhase2 = m_sysAnimEnabled;
-                    grp.phase2CheckLeft = false;
                     grp.lastMoveDir = newDir;
                     grp.lastMoveTickMs = now;
                     needAnim = grp.animating;
@@ -860,21 +858,14 @@ private:
                     return;
                 }
 
-                // 打开应用两段式：先锁右边界将左边界直接左移至 newL，再将右边界展开至 newR
+                // 打开应用时，两侧边界使用同一条时间轴向最终位置移动。
                 if (newDir > 0 && newL < oldL - 2 && newR > oldR + 2) {
-                    grp.pending = { { newL, oldR } };
-                    CommitGroupPending(grp, g_config.ScaledSec(g_config.phase1DurationMs));
-                    grp.phase2Target = newSpans;
-                    grp.phase2DurationSec = g_config.ScaledSec(g_config.openExpandDurationMs);
-                    grp.hasPhase2 = m_sysAnimEnabled;
-                    grp.phase2CheckLeft = true;
+                    grp.hasPhase2 = false;
+                    grp.pending = newSpans;
+                    CommitGroupPending(grp, g_config.ScaledSec(g_config.openExpandDurationMs));
                     grp.lastMoveDir = newDir;
                     grp.lastMoveTickMs = now;
                     needAnim = grp.animating;
-                    if (!m_sysAnimEnabled) {
-                        grp.pending = newSpans;
-                        CommitGroupPending(grp, 0.0f);
-                    }
                     return;
                 }
             }
