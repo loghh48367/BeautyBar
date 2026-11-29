@@ -1,29 +1,33 @@
-# BeautyBar — Windows 11 任务栏 Dock 悬浮美化
+# BeautyBar
 
-一款纯绿色单文件、零进程注入的 C++17 原生桌面工具，将 Windows 10/11 居中和非居中任务栏改造为 **Dock 悬浮圆角胶囊样式**。
+![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D4)
+![Language](https://img.shields.io/badge/Language-C%2B%2B17-00599C)
+![License](https://img.shields.io/badge/License-MIT-10B981)
+
+一款纯绿色单文件、零进程注入的 Windows 任务栏 **Dock 悬浮胶囊美化工具**。保留系统原生材质与交互体验，同时让任务栏空白区域完全透明。
+
+---
 
 ## 核心特性
 
-- **纯绿色单文件**：采用静态链接，不向 `explorer.exe` 注入代码。
+- **纯绿色单文件**：静态编译输出单个 `BeautyBar.exe`（约 370 KB），正常运行时使用 Windows 系统组件，不向 `explorer.exe` 注入代码。
 - **Dock 悬浮胶囊与抗锯齿圆角**：应用区四角 `8px` 抗锯齿圆角悬浮；右侧系统托盘区左侧双圆角、右侧紧贴屏幕边缘，独立防抖。
-- **透明空白区点击打开任务视图**：应用区与状态栏区之间的空白区域完全透明显示壁纸/底层窗口；左键点击透明空白区域即可打开 Windows 任务视图（`Win + Tab`），自动排除 Dock 本体、上下留白条与任何遮挡浮窗。
-- **与 Win11 原生同步的分场景动画**：
-  - 打开应用：实时平滑跟随左移并向右展开。
+- **透明空白区点击打开任务视图**：应用区与系统托盘之间的空白区域完全透明显示壁纸/底层窗口；左键点击透明空白区域即可打开 Windows 任务视图（`Win + Tab`），自动排除 Dock 本体、上下留白条及任何遮挡浮窗。
+- **跟随 Windows 任务栏布局变化的分场景动画**：
+  - 打开应用：实时跟随左移并向右展开。
   - 关闭最右侧应用：先锁定左边界收缩右边界，再整体右移。
   - 关闭中间应用：先保持外框等待应用下滑消失，再两侧同时向内收缩。
-  - 统一采用 Win11 Fluent 位移曲线 `cubic-bezier(0.33, 0.00, 0.15, 1.00)`，自动适配系统动画开关、浅/深色主题切换、全屏游戏/视频自动隐藏与退出恢复、多显示器与混合 DPI。
-- **原生设置界面与配置持久化**：双击托盘图标或右键点击 **打开设置…** 即可实时调节并保存至同目录 `BeautyBar.ini`：
+  - 统一采用 自定义位移曲线 `cubic-bezier(0.33, 0.00, 0.15, 1.00)`，自动读取系统动画开关（`SPI_GETCLIENTAREAANIMATION`）与显示器刷新率（`DwmGetCompositionTimingInfo`）。
+- **原生 DPI 自适应设置界面**：支持 Per-Monitor DPI 缩放（多屏不同缩放比实时自适应），配置自动保存至同目录 `BeautyBar.ini`：
   - 启用/暂停任务栏美化、透明区点击任务视图开关、开机自动启动
-  - Dock 圆角半径（`2~20 px`）、胶囊左右留白（`2~24 px`）、上下悬浮留白（`0~8 px`）
-  - 动画速度倍率（`50~150 %`）
-  - 支持一键恢复默认，退出程序时自动卸载钩子并恢复任务栏原貌。
+  - Dock 圆角半径（`2 ~ 20 px`）、胶囊左右留白（`2 ~ 24 px`）、上下悬浮留白（`0 ~ 8 px`）
+  - 动画速度倍率（`50 ~ 150 %`）
 
-## 快速使用
+## 下载与安装
 
-从 [GitHub Releases](https://github.com/loghh48367/BeautyBar/releases) 下载 Windows x64 便携包，解压到可写目录。
+从 [GitHub Releases](https://github.com/loghh48367/BeautyBar/releases) 获取 Windows x64 发行包。安装版提供安装向导和开始菜单入口。便携版解压到可写目录后双击 `BeautyBar.exe` 即可使用。查看 [安装、升级与卸载](INSTALL.md)。
 
-1. 直接双击运行 `BeautyBar.exe`（后台静默运行并在系统托盘显示专属图标）。
-2. **双击托盘图标**打开“BeautyBar 设置”窗口，或**右键托盘图标**切换开关、刷新布局、退出并恢复任务栏。
+如遇到兼容性问题，可提交 [Issue](https://github.com/loghh48367/BeautyBar/issues)，附上 Windows 版本、任务栏布局、显示缩放和复现步骤。
 
 ## 从源码编译
 
@@ -32,3 +36,7 @@
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
+
+## 来源与许可证
+
+查看 [来源及第三方说明](THIRD_PARTY_NOTICES.md) 和 [MIT 许可证](LICENSE)。

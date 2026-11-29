@@ -1,7 +1,7 @@
 ﻿$ErrorActionPreference = 'Stop'
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$gppItem = Get-ChildItem -Path "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT*\mingw64\bin\g++.exe" | Select-Object -First 1
+$gppItem = Get-ChildItem -Path "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT*\mingw64\bin\g++.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
 if (-not $gppItem) {
     $gppCmd = Get-Command g++.exe -ErrorAction SilentlyContinue
     if (-not $gppCmd) {
@@ -17,8 +17,6 @@ if (-not (Test-Path $windres)) {
     throw "未找到 windres.exe: $windres"
 }
 
-Stop-Process -Name BeautyBar -Force -ErrorAction SilentlyContinue
-
 Write-Host "正在编译图标资源 BeautyBar.res ..."
 & $windres (Join-Path $Root "assets\BeautyBar.rc") -I (Join-Path $Root "assets") -O coff -o (Join-Path $Root "BeautyBar.res")
 if ($LASTEXITCODE -ne 0) { throw "BeautyBar.rc 编译失败" }
@@ -29,7 +27,7 @@ Write-Host "正在编译单文件版 BeautyBar.exe ..."
   (Join-Path $Root "src\BeautyBar.cpp") `
   (Join-Path $Root "BeautyBar.res") `
   -o (Join-Path $Root "BeautyBar.exe") `
-  -luser32 -lgdi32 -lgdiplus -ldwmapi -luiautomationcore -lole32 -loleaut32 -lshell32 -luuid -lwinmm
+  -luser32 -lgdi32 -lgdiplus -ldwmapi -luiautomationcore -lole32 -loleaut32 -lshell32 -luuid -lwinmm -ladvapi32
 if ($LASTEXITCODE -ne 0) { throw "BeautyBar.exe 编译失败" }
 
 Write-Host "编译完成！"
