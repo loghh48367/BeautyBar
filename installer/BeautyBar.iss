@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "0.1.1"
 #endif
 
 [Setup]
@@ -9,9 +9,10 @@ AppVersion={#MyAppVersion}
 AppPublisherURL=https://github.com/loghh48367/BeautyBar
 AppSupportURL=https://github.com/loghh48367/BeautyBar/issues
 AppUpdatesURL=https://github.com/loghh48367/BeautyBar/releases
-DefaultDirName={localappdata}\Programs\BeautyBar
+DefaultDirName={autopf}\BeautyBar
 DefaultGroupName=BeautyBar
 PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
 MinVersion=10.0
@@ -31,6 +32,12 @@ Source: "..\BeautyBar.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"
 Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"
 Source: "..\INSTALL.md"; DestDir: "{app}"
+
+[INI]
+Filename: "{app}\BeautyBar.shared.ini"; Section: "Installation"; Key: "Shared"; String: "1"; Check: IsAdminInstallMode
+
+[UninstallDelete]
+Type: files; Name: "{app}\BeautyBar.shared.ini"; Check: IsAdminInstallMode
 
 [Tasks]
 Name: desktopicon; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked

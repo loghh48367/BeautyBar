@@ -19,6 +19,7 @@
 #include <gdiplus.h>
 #include <mmsystem.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <UIAutomation.h>
 
 #include <algorithm>
@@ -1775,12 +1776,25 @@ static std::wstring GetIniPath() {
     if (wchar_t* slash = wcsrchr(path, L'\\')) {
         wcscpy_s(slash + 1, MAX_PATH - static_cast<size_t>(slash + 1 - path), L"BeautyBar.ini");
     }
-    return path;
+    const std::wstring portableIni = path;
+    const std::wstring marker = portableIni.substr(0, portableIni.find_last_of(L'\\') + 1)
+        + L"BeautyBar.shared.ini";
+    if (GetFileAttributesW(marker.c_str()) == INVALID_FILE_ATTRIBUTES) return portableIni;
+
+    wchar_t localAppData[MAX_PATH]{};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, localAppData))) {
+        return {};
+    }
+    const std::wstring settingsDir = std::wstring(localAppData) + L"\\BeautyBar";
+    if (!CreateDirectoryW(settingsDir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        return {};
+    }
+    return settingsDir + L"\\BeautyBar.ini";
 }
 
 static void LoadConfigFromIni() {
     const std::wstring ini = GetIniPath();
-    if (GetFileAttributesW(ini.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    if (ini.empty() || GetFileAttributesW(ini.c_str()) == INVALID_FILE_ATTRIBUTES) return;
 
     const int padLR = std::clamp<int>(GetPrivateProfileIntW(L"BeautyBar", L"PaddingLR", 8, ini.c_str()), 2, 24);
     g_config.islandPaddingLeft   = static_cast<float>(padLR);
@@ -1795,6 +1809,7 @@ static void LoadConfigFromIni() {
 
 static void SaveConfigToIni() {
     const std::wstring ini = GetIniPath();
+    if (ini.empty()) return;
     auto writeInt = [&](const wchar_t* key, int val) {
         wchar_t buf[32]{};
         swprintf(buf, 32, L"%d", val);

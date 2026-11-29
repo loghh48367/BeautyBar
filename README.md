@@ -18,14 +18,14 @@
   - 关闭最右侧应用：先锁定左边界收缩右边界，再整体右移。
   - 关闭中间应用：先保持外框等待应用下滑消失，再两侧同时向内收缩。
   - 统一采用 自定义位移曲线 `cubic-bezier(0.33, 0.00, 0.15, 1.00)`，自动读取系统动画开关（`SPI_GETCLIENTAREAANIMATION`）与显示器刷新率（`DwmGetCompositionTimingInfo`）。
-- **原生 DPI 自适应设置界面**：支持 Per-Monitor DPI 缩放（多屏不同缩放比实时自适应），配置自动保存至同目录 `BeautyBar.ini`：
+- **原生 DPI 自适应设置界面**：支持 Per-Monitor DPI 缩放（多屏不同缩放比实时自适应），设置文件为 `BeautyBar.ini`：
   - 启用/暂停任务栏美化、透明区点击任务视图开关、开机自动启动
   - Dock 圆角半径（`2 ~ 20 px`）、胶囊左右留白（`2 ~ 24 px`）、上下悬浮留白（`0 ~ 8 px`）
   - 动画速度倍率（`50 ~ 150 %`）
 
 ## 下载与安装
 
-从 [GitHub Releases](https://github.com/loghh48367/BeautyBar/releases) 获取 Windows x64 发行包。安装版提供安装向导和开始菜单入口。便携版解压到可写目录后双击 `BeautyBar.exe` 即可使用。查看 [安装、升级与卸载](INSTALL.md)。
+从 [GitHub Releases](https://github.com/loghh48367/BeautyBar/releases) 获取 Windows x64 发行包。安装版可选择仅为我安装或为所有用户安装，并提供开始菜单入口。便携版解压到可写目录后双击 `BeautyBar.exe` 即可使用。查看 [安装、升级与卸载](INSTALL.md)。
 
 如遇到兼容性问题，可提交 [Issue](https://github.com/loghh48367/BeautyBar/issues)，附上 Windows 版本、任务栏布局、显示缩放和复现步骤。
 
