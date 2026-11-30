@@ -26,3 +26,5 @@ BeautyBar 面向 Windows 10 / 11 x64。安装版可选择仅为当前账号安�
 ## 构建安装包
 
 先按 [README](README.md#从源码编译) 生成仓库根目录的 `BeautyBar.exe`。安装 [Inno Setup](https://jrsoftware.org/isinfo.php) 6.5 或更新版本，然后在 Inno Setup Compiler 中打开并编译 `installer/BeautyBar.iss`。输出位于 `dist`。命令行可用 `ISCC.exe /DMyAppVersion=0.1.2 installer\BeautyBar.iss`，版本号应与对应的 Git 标签一致。
+
+如需打包含原生玻璃宿主和ExplorerTAP 的预览版，参见 [预览版构建与包装](installer/PREVIEW-BUILD.md)。
