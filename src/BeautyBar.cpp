@@ -446,7 +446,6 @@ public:
     }
 
     void RefreshThemeState() {
-        m_isLightTheme.store(QuerySystemLightTheme(), std::memory_order_release);
         RefreshSystemAnimationSettings();
     }
 
@@ -1105,20 +1104,6 @@ private:
             return pGetDpiForWindow(hwnd);
         }
         return 96;
-    }
-
-    static bool QuerySystemLightTheme() {
-        DWORD value = 0;
-        DWORD size = sizeof(value);
-        LSTATUS st = RegGetValueW(
-            HKEY_CURRENT_USER,
-            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-            L"SystemUsesLightTheme",
-            RRF_RT_REG_DWORD,
-            nullptr,
-            &value,
-            &size);
-        return (st == ERROR_SUCCESS && value != 0);
     }
 
     static bool IsShellOverview(HWND foreground, HWND taskbar) {
@@ -1780,32 +1765,6 @@ private:
             std::fill_n(cache.backdropPixels, static_cast<size_t>(barW) * barH, 0u);
         }
         DrawGlassRefraction(hwndTaskbar, cache, screen, allAnimated, barW, barH);
-        {
-            Gdiplus::Graphics graphics(cache.backdropMemDc);
-            graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-            graphics.SetCompositingMode(Gdiplus::CompositingModeSourceOver);
-
-            const float height = static_cast<float>(barH);
-            const float width = static_cast<float>(barW);
-            const float scale = cache.dpiScale;
-            const float top = std::clamp(g_config.dockMarginTop * scale, 0.0f, height * 0.20f) + 1.0f;
-            const float bottom = height - std::clamp(g_config.dockMarginBottom * scale, 0.0f, height * 0.20f) - 1.0f;
-            if (bottom - top >= 4.0f) {
-                const bool light = m_isLightTheme.load(std::memory_order_acquire);
-                const Gdiplus::Color glassTint = light
-                    ? Gdiplus::Color(30, 238, 240, 245)
-                    : Gdiplus::Color(34, 48, 55, 68);
-                Gdiplus::SolidBrush glassBody(glassTint);
-                for (const auto& span : allAnimated) {
-                    const float left = std::clamp(span.left, 0.0f, width);
-                    const float right = std::clamp(span.right, 0.0f, width);
-                    Gdiplus::GraphicsPath interior;
-                    AppendDockIslandToPath(interior, left <= 0.5f ? left : left + 1.0f,
-                        right >= width - 0.5f ? right : right - 1.0f, width, scale, top, bottom);
-                    graphics.FillPath(&glassBody, &interior);
-                }
-            }
-        }
 
         POINT location{cache.barRect.left, cache.barRect.top};
         POINT origin{};
@@ -1966,7 +1925,6 @@ private:
     bool m_sysAnimEnabled = true;
     UINT m_frameIntervalMs = 16;
 
-    std::atomic<bool> m_isLightTheme{ false };
 
     std::thread m_workerThread;
     HANDLE m_workerWakeEvent = nullptr;
@@ -2038,7 +1996,10 @@ static HRESULT SetNativeTaskbarMaterial(TaskbarAppearanceService& service, HWND 
         case 1: result = service.SetTaskbarAppearance(taskbar, TaskbarBrush::Acrylic, 0x70695C54); break;
         case 2: result = service.SetTaskbarAppearance(taskbar, TaskbarBrush::SolidColor, 0); break;
         case 3: result = service.SetTaskbarBlur(taskbar, 0x345B493C, 10.0f); break;
-        case kLiquidGlassMaterial: result = service.SetTaskbarBlur(taskbar, 0, 1.93f); break;
+        case kLiquidGlassMaterial:
+            // Keep the tint in Explorer's background so icons retain their native color.
+            result = service.SetTaskbarBlur(taskbar, 0x22443730, 1.93f);
+            break;
         case kMicaMaterial:
             result = g_nativeGlassReady.load(std::memory_order_acquire)
                 ? service.SetTaskbarAppearance(taskbar, TaskbarBrush::SolidColor, 0)
