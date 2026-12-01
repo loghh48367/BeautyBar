@@ -26,7 +26,7 @@
 
 ## 下载与安装
 
-从 [GitHub Releases](https://github.com/loghh48367/BeautyBar/releases) 获取 Windows x64 发行包。安装版可选择仅为我安装或为所有用户安装，并提供开始菜单入口。便携版解压到可写目录后双击 `BeautyBar.exe` 即可使用。查看 [安装、升级与卸载](INSTALL.md)。
+从 [BeautyBar v0.1.3](https://github.com/loghh48367/BeautyBar/releases/tag/v0.1.3) 获取 Windows x64 安装包或便携版。安装版可选择仅为我安装或为所有用户安装，并提供开始菜单入口。便携版解压到可写目录后双击 `BeautyBar.exe` 即可使用。查看 [安装、升级与卸载](INSTALL.md)。
 
 如遇到兼容性问题，可提交 [Issue](https://github.com/loghh48367/BeautyBar/issues)，附上 Windows 版本、任务栏布局、显示缩放和复现步骤。
 

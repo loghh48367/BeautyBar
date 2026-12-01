@@ -1,15 +1,17 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.2"
+  #define MyAppVersion "0.1.3"
 #endif
 
-#ifdef PayloadDir
-  #ifnexist PayloadDir + "\ExplorerTAP.dll"
+#ifndef PayloadDir
+  #error Specify an absolute PayloadDir containing the full release bundle
+#endif
+
+#ifnexist PayloadDir + "\ExplorerTAP.dll"
     #error Missing ExplorerTAP.dll in release payload
   #endif
   #ifnexist PayloadDir + "\NativeGlassHost\BeautyBarGlassHost.exe"
     #error Missing BeautyBarGlassHost.exe in release payload
   #endif
-#endif
 
 [Setup]
 AppId=BeautyBar.loghh48367
@@ -37,14 +39,10 @@ Compression=lzma2
 SolidCompression=yes
 
 [Files]
-#ifdef PayloadDir
 Source: "{#PayloadDir}\BeautyBar.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\ExplorerTAP.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\ExplorerTAP-COPYING.md"; DestDir: "{app}"
 Source: "{#PayloadDir}\NativeGlassHost\*"; DestDir: "{app}\NativeGlassHost"; Flags: ignoreversion recursesubdirs createallsubdirs
-#else
-Source: "..\BeautyBar.exe"; DestDir: "{app}"; Flags: ignoreversion
-#endif
 Source: "..\LICENSE"; DestDir: "{app}"
 Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"
 Source: "..\INSTALL.md"; DestDir: "{app}"

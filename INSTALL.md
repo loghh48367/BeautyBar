@@ -18,13 +18,11 @@ BeautyBar 面向 Windows 10 / 11 x64。安装版可选择仅为当前账号安�
 
 ## 升级与卸载
 
-- 安装版升级前先从托盘退出，再运行新版安装程序并使用同一目录。
+- 安装版升级前先从托盘退出，再运行新版安装程序并选择与旧版相同的安装范围和目录。全用户升级需要管理员授权，其他已登录账号如在运行 BeautyBar，也应先退出。
 - 安装版卸载前先从托盘退出，然后在 Windows「设置 → 应用」中卸载 BeautyBar。
 - 便携版卸载前，在设置里关闭开机自启并保存，然后从托盘退出，最后删除解压目录。
 - 如需保留设置，备份相应目录中的 `BeautyBar.ini`。共享安装使用上文所列的账号专属目录；其余安装方式使用程序同目录。清除设置时，退出程序后手动删除该文件。
 
 ## 构建安装包
 
-先按 [README](README.md#从源码编译) 生成仓库根目录的 `BeautyBar.exe`。安装 [Inno Setup](https://jrsoftware.org/isinfo.php) 6.5 或更新版本，然后在 Inno Setup Compiler 中打开并编译 `installer/BeautyBar.iss`。输出位于 `dist`。命令行可用 `ISCC.exe /DMyAppVersion=0.1.2 installer\BeautyBar.iss`，版本号应与对应的 Git 标签一致。
-
-如需打包含原生玻璃宿主和ExplorerTAP 的预览版，参见 [预览版构建与包装](installer/PREVIEW-BUILD.md)。
+使用 Inno Setup 6.5 或更新版本。完整运行文件和构建命令见 [构建与包装](installer/PREVIEW-BUILD.md)。

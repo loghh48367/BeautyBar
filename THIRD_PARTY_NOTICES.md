@@ -47,4 +47,4 @@ SOFTWARE.
 
 ## ExplorerTAP
 
-BeautyBar's preview packages include the upstream [TranslucentTB ExplorerTAP](https://github.com/TranslucentTB/TranslucentTB/tree/05bbdf57c8a185bfbb44e5f11457e45365994e82/ExplorerTAP), distributed under GPL-3.0. The installed `ExplorerTAP-COPYING.md` contains its license. The corresponding source archive, including the exact upstream snapshot and its build files, is attached to [the same release](https://github.com/loghh48367/BeautyBar/releases/tag/v0.1.3-preview.1).
+BeautyBar's Windows packages include the upstream [TranslucentTB ExplorerTAP](https://github.com/TranslucentTB/TranslucentTB/tree/05bbdf57c8a185bfbb44e5f11457e45365994e82/ExplorerTAP), distributed under GPL-3.0. The installed `ExplorerTAP-COPYING.md` contains its license. The corresponding source archive, including the exact upstream snapshot and its build files, is attached to [the same release](https://github.com/loghh48367/BeautyBar/releases/tag/v0.1.3).
