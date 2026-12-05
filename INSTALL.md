@@ -8,13 +8,13 @@ BeautyBar 面向 Windows 10 / 11 x64。安装版可选择仅为当前账号安�
 2. 正在运行旧版时，先右键点击托盘图标，选择「退出并恢复任务栏」。
 3. 双击安装包。选择「Install for me only」仅为当前账号安装，默认位于 %LocalAppData%\Programs\BeautyBar，无需管理员权限。选择「Install for all users」为所有用户安装，默认位于 %ProgramFiles%\BeautyBar，需要管理员授权。桌面快捷方式可按需勾选。
 4. 从开始菜单启动 BeautyBar。双击托盘图标打开设置。托盘中找不到图标时，先展开任务栏右侧的隐藏图标。
-5. 需要开机自启时，在 BeautyBar 设置中勾选「开机自动启动 BeautyBar」，然后应用并保存。
+5. 需要开机自启时，在 BeautyBar 设置中选择普通或登录时优先启动，然后应用并保存。
 
 共享安装为各账号分别保存设置，路径为 %LocalAppData%\BeautyBar\BeautyBar.ini，自启也由各账号分别设置。共享安装卸载前，请让正在运行程序的账号退出 BeautyBar，已启用自启的账号先关闭自启。
 
 ## 便携版
 
-从 Releases 下载 `BeautyBar-windows-x64.zip`，解压到当前用户可写目录，再双击 `BeautyBar.exe`。建议固定文件位置。移动便携版前先关闭开机自启，再正常退出。移动后可在设置中重新开启自启。
+从 Releases 下载 `BeautyBar-0.1.4-windows-x64.zip`，解压到当前用户可写目录，再双击 `BeautyBar.exe`。建议固定文件位置。移动便携版前先关闭开机自启，再正常退出。移动后可在设置中重新开启自启。
 
 ## 升级与卸载
 

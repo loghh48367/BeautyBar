@@ -161,6 +161,7 @@ namespace AppIds {
     constexpr UINT WM_TRAYICON       = WM_APP + 100;
     constexpr UINT WM_UIA_UPDATED    = WM_APP + 101;
     constexpr UINT WM_OPEN_TASKVIEW  = WM_APP + 102;
+    constexpr UINT WM_READ_STARTUP   = WM_APP + 103;
     constexpr UINT TIMER_FALLBACK    = 2;
     constexpr UINT TIMER_GLASS_REFRESH = 5;
     constexpr UINT TIMER_ANIMATION   = 3;
@@ -171,6 +172,8 @@ namespace AppIds {
     constexpr UINT CMD_TOGGLE_ENABLE = 2001;
     constexpr UINT CMD_FORCE_REFRESH = 2002;
     constexpr UINT CMD_EXIT          = 2003;
+    constexpr UINT CMD_TASKVIEW_CLICK = 2004;
+    constexpr UINT CMD_MATERIAL_FIRST = 2010;
     constexpr wchar_t kMutexSingleInstance[] = L"Local\\BeautyBar_SingleInstance";
 }
 
@@ -223,6 +226,68 @@ struct IslandGroupState {
     bool  hasPhase2         = false;
 };
 
+// Both layered-window output and screen sampling use top-down 32-bit DIBs.
+class PixelBuffer {
+public:
+    HDC dc = nullptr;
+    uint32_t* pixels = nullptr;
+
+    PixelBuffer() = default;
+    PixelBuffer(const PixelBuffer&) = delete;
+    PixelBuffer& operator=(const PixelBuffer&) = delete;
+    ~PixelBuffer() { Reset(); }
+
+    bool Ensure(HDC screen, int width, int height) {
+        if (dc && width == width_ && height == height_) return true;
+        Reset();
+        dc = CreateCompatibleDC(screen);
+        if (!dc) return false;
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        void* raw = nullptr;
+        bitmap_ = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &raw, nullptr, 0);
+        original_ = bitmap_ ? SelectObject(dc, bitmap_) : nullptr;
+        if (!raw || !original_ || original_ == HGDI_ERROR) {
+            Reset();
+            return false;
+        }
+        pixels = static_cast<uint32_t*>(raw);
+        width_ = width;
+        height_ = height;
+        return true;
+    }
+
+private:
+    void Reset() {
+        if (original_ && original_ != HGDI_ERROR) SelectObject(dc, original_);
+        if (bitmap_) DeleteObject(bitmap_);
+        if (dc) DeleteDC(dc);
+        dc = nullptr;
+        bitmap_ = nullptr;
+        original_ = nullptr;
+        pixels = nullptr;
+        width_ = height_ = 0;
+    }
+
+    HBITMAP bitmap_ = nullptr;
+    HGDIOBJ original_ = nullptr;
+    int width_ = 0;
+    int height_ = 0;
+};
+
+// The renderer measures neighboring content. The COM worker applies tint below the icons.
+struct BackdropRange {
+    float darkest = 0.0f;
+    float brightest = 1.0f;
+};
+static std::mutex g_backdropRangeMutex;
+static std::unordered_map<HWND, BackdropRange> g_backdropRanges;
+
 struct TaskbarCache {
     RECT barRect{};
     float dpiScale = 1.0f;
@@ -235,17 +300,16 @@ struct TaskbarCache {
 
     bool initialized = false;
     bool isFullscreen = false;
+    bool shellSurfaceActive = false;
+    std::vector<AnimatedSpan> renderSpans;
+    std::vector<HorizontalSpan> roundedSpans;
+    float opticalProgress = 0.0f;
+    ULONGLONG lastPresentedMs = 0;
 
 
     HWND    backdropHwnd = nullptr;
-    HDC     backdropMemDc = nullptr;
-    HBITMAP backdropDib = nullptr;
-    uint32_t* backdropPixels = nullptr;
-    HGDIOBJ backdropOldBmp = nullptr;
-    int     dibW = 0;
-    int     dibH = 0;
-
-
+    PixelBuffer backdrop;
+    PixelBuffer sampling;
 };
 
 // ============================================================================
@@ -254,72 +318,20 @@ struct TaskbarCache {
 static int g_materialMode = 0;
 constexpr int kLiquidGlassMaterial = 4;
 constexpr int kMicaMaterial = 5;
+constexpr int kDewGlassMaterial = 6;
 
-static std::atomic<bool> g_nativeGlassReady{false};
-static HANDLE g_nativeGlassProcess = nullptr;
-static std::wstring g_nativeGlassLayout;
-static std::string g_nativeGlassLastLayout;
-static bool g_nativeGlassAttempted = false;
+static constexpr const wchar_t* kMaterialNames[] = {
+    L"Windows 默认", L"亚克力", L"透明", L"模糊", L"液态玻璃", L"高斯模糊", L"凝露玻璃"
+};
+static_assert(ARRAYSIZE(kMaterialNames) == kDewGlassMaterial + 1);
 static bool ApplyMaterialMode();
-
-static void StartNativeGlassHost() {
-    if (g_nativeGlassAttempted) return;
-    g_nativeGlassAttempted = true;
-    wchar_t path[MAX_PATH]{}, temporary[MAX_PATH]{};
-    const DWORD length = GetModuleFileNameW(nullptr, path, ARRAYSIZE(path));
-    const DWORD tempLength = GetTempPathW(ARRAYSIZE(temporary), temporary);
-    if (!length || length >= ARRAYSIZE(path) || !tempLength || tempLength >= ARRAYSIZE(temporary)) return;
-    std::wstring exe(path, length);
-    const auto separator = exe.find_last_of(L"\\/");
-    if (separator == std::wstring::npos) return;
-    exe.resize(separator + 1);
-    exe += L"NativeGlassHost\\BeautyBarGlassHost.exe";
-    if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) return;
-
-    g_nativeGlassLayout = std::wstring(temporary, tempLength) + L"BeautyBarGlass-" +
-                          std::to_wstring(GetCurrentProcessId()) + L".layout";
-    DeleteFileW((g_nativeGlassLayout + L".ready").c_str());
-    DeleteFileW((g_nativeGlassLayout + L".error").c_str());
-    std::wstring command = L"\"" + exe + L"\" \"" + g_nativeGlassLayout + L"\" " +
-                           std::to_wstring(GetCurrentProcessId());
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
-    PROCESS_INFORMATION child{};
-    if (CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &child)) {
-        CloseHandle(child.hThread);
-        g_nativeGlassProcess = child.hProcess;
-    }
-}
-
-static void StopNativeGlassHost() {
-    if (g_nativeGlassProcess) CloseHandle(g_nativeGlassProcess);
-    if (!g_nativeGlassLayout.empty()) {
-        DeleteFileW(g_nativeGlassLayout.c_str());
-        DeleteFileW((g_nativeGlassLayout + L".ready").c_str());
-    }
-}
-
-static void PublishNativeGlassLayout(const std::string& layout) {
-    if (!g_nativeGlassProcess || layout == g_nativeGlassLastLayout) return;
-    const std::wstring temp = g_nativeGlassLayout + L".tmp";
-    FILE* stream = _wfopen(temp.c_str(), L"wb");
-    if (!stream) return;
-    const size_t written = std::fwrite(layout.data(), 1, layout.size(), stream);
-    const int closed = std::fclose(stream);
-    if (written == layout.size() && closed == 0 &&
-        MoveFileExW(temp.c_str(), g_nativeGlassLayout.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        g_nativeGlassLastLayout = layout;
-    } else {
-        DeleteFileW(temp.c_str());
-    }
-}
-
 
 static void AppendDockIslandToPath(
     Gdiplus::GraphicsPath& path,
     float L, float R,
     float barW, float dpiScale,
-    float yTop, float yBot) {
+    float yTop, float yBot,
+    float radiusInset = 0.0f) {
     const float W = R - L;
     const float H = yBot - yTop;
     if (W < 4.0f || H < 4.0f) return;
@@ -327,7 +339,7 @@ static void AppendDockIslandToPath(
     const bool flushLeft  = (L <= 0.5f);
     const bool flushRight = (R >= barW - 0.5f);
 
-    float r = std::max(2.0f, g_config.dockCornerRadius * dpiScale);
+    float r = std::max(1.0f, g_config.dockCornerRadius * dpiScale - radiusInset);
     r = std::min(r, H * 0.48f);
     r = std::min(r, W * 0.45f);
     const float d = r * 2.0f;
@@ -376,19 +388,21 @@ public:
         m_msgHwnd = msgHwnd;
         m_hInstance = hInstance;
 
-        Gdiplus::GdiplusStartupInput gdiInput;
-        if (Gdiplus::GdiplusStartup(&m_gdiplusToken, &gdiInput, nullptr) != Gdiplus::Ok) {
-            return false;
-        }
-
-        RefreshThemeState();
-
         m_workerWakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!m_workerWakeEvent) {
             return false;
         }
         m_workerStop.store(false, std::memory_order_release);
         m_workerThread = std::thread(&TaskbarBeautifier::WorkerThreadMain, this);
+
+        RequestAsyncRefresh(true);
+
+        Gdiplus::GdiplusStartupInput gdiInput;
+        if (Gdiplus::GdiplusStartup(&m_gdiplusToken, &gdiInput, nullptr) != Gdiplus::Ok) {
+            return false;
+        }
+
+        RefreshSystemAnimationSettings();
 
         RegisterBackdropWindowClass();
         InstallWinEventHooks();
@@ -398,17 +412,15 @@ public:
         }
 
         SetTimer(m_msgHwnd, AppIds::TIMER_GLASS_REFRESH, 100, nullptr);
-        RequestAsyncRefresh(true);
         return true;
     }
 
     void Shutdown() {
-        if (m_msgHwnd) {
-            KillTimer(m_msgHwnd, AppIds::TIMER_FALLBACK);
-            KillTimer(m_msgHwnd, AppIds::TIMER_GLASS_REFRESH);
-            KillTimer(m_msgHwnd, AppIds::TIMER_ANIMATION);
-            KillTimer(m_msgHwnd, AppIds::TIMER_STABILITY);
-        }
+        if (!m_msgHwnd) return;
+        KillTimer(m_msgHwnd, AppIds::TIMER_FALLBACK);
+        KillTimer(m_msgHwnd, AppIds::TIMER_GLASS_REFRESH);
+        KillTimer(m_msgHwnd, AppIds::TIMER_ANIMATION);
+        KillTimer(m_msgHwnd, AppIds::TIMER_STABILITY);
         EndHighResTimerPeriod();
 
         UninstallWinEventHooks();
@@ -431,6 +443,7 @@ public:
             Gdiplus::GdiplusShutdown(m_gdiplusToken);
             m_gdiplusToken = 0;
         }
+        m_msgHwnd = nullptr;
     }
 
     bool IsEnabled() const noexcept { return m_enabled.load(std::memory_order_acquire); }
@@ -447,6 +460,7 @@ public:
 
     void RefreshThemeState() {
         RefreshSystemAnimationSettings();
+        ApplyMaterialMode();
     }
 
     // 读取 Windows 系统“动画效果”开关与 DWM 合成器真实刷新率
@@ -517,7 +531,7 @@ public:
 
         for (auto it = m_caches.begin(); it != m_caches.end();) {
             if (!IsWindow(it->first)) {
-                DestroyBackdropResources(it->second);
+                DestroyBackdropResources(it->first, it->second);
                 it = m_caches.erase(it);
             } else {
                 ++it;
@@ -529,13 +543,15 @@ public:
         bool needStabilityCheck = false;
 
         for (const auto& snap : snapshots) {
+            if (IsTaskbarShellSurface(snap.hwnd)) continue;
             auto& cache = m_caches[snap.hwnd];
             const bool sameRect = EqualRect(&cache.barRect, &snap.barRect) != FALSE;
 
+            const bool dpiChanged = cache.dpiScale != snap.dpiScale;
             cache.barRect = snap.barRect;
             cache.dpiScale = snap.dpiScale;
 
-            if (!cache.initialized || forceSnap || !sameRect) {
+            if (!cache.initialized || forceSnap || !sameRect || dpiChanged) {
                 cache.lastAppliedRgnSpans.clear();
                 cache.app.target = snap.appSpans;
                 SyncGroupToTarget(cache.app);
@@ -568,8 +584,8 @@ public:
             ProcessTrayGroupUpdate(cache.tray, snap.traySpans,
                                    now, needAnimationLoop, needStabilityCheck);
 
-            if (!needAnimationLoop) {
-                ApplyDockRegion(snap.hwnd, cache);
+            if (!cache.app.animating && !cache.tray.animating) {
+                ApplyDockRegion(snap.hwnd, cache, true);
             }
         }
 
@@ -606,47 +622,40 @@ public:
         }
     }
 
-    // 按实际经过的时间与配置的 Fluent 缓动曲线驱动动画
     void OnGlassRefresh() {
-        const bool useNativeGlass = IsEnabled() && g_materialMode == kMicaMaterial;
-        if (useNativeGlass) StartNativeGlassHost();
-        std::string layout;
-        if (useNativeGlass && g_nativeGlassProcess) {
-            for (const auto& [hwnd, cache] : m_caches) {
-                if (!cache.initialized || !IsWindowVisible(hwnd) || cache.isFullscreen) continue;
-                const int barW = cache.barRect.right - cache.barRect.left;
-                const int barH = cache.barRect.bottom - cache.barRect.top;
-                if (barW <= 0 || barH <= 0) continue;
-                const int top = static_cast<int>(std::lround(g_config.dockMarginTop * cache.dpiScale));
-                const int bottom = static_cast<int>(std::lround(g_config.dockMarginBottom * cache.dpiScale));
-                int index = 0;
-                const auto append = [&](const std::vector<AnimatedSpan>& spans) {
-                    for (const auto& span : spans) {
-                        const int left = std::clamp(static_cast<int>(std::lround(span.left)), 0, barW);
-                        const int right = std::clamp(static_cast<int>(std::lround(span.right)), 0, barW);
-                        const int radius = std::min({static_cast<int>(std::lround(g_config.dockCornerRadius * cache.dpiScale)),
-                                                     (right - left) / 2, (barH - top - bottom) / 2});
-                        layout += std::to_string(reinterpret_cast<std::intptr_t>(hwnd)) + " " + std::to_string(index++) + " " +
-                            std::to_string(cache.barRect.left + left) + " " + std::to_string(cache.barRect.top + top) + " " +
-                            std::to_string(right - left) + " " + std::to_string(barH - top - bottom) + " " +
-                            std::to_string(radius) + "\n";
-                    }
-                };
-                append(cache.app.current);
-                append(cache.tray.current);
+        if (!IsEnabled()) return;
+        const HWND foreground = GetForegroundWindow();
+        const bool foregroundChanged = foreground != m_lastForeground;
+        m_lastForeground = foreground;
+        bool shellChanged = false;
+        for (auto& [hwnd, cache] : m_caches) {
+            if (!IsWindow(hwnd)) continue;
+            const bool visible = IsWindowVisible(hwnd);
+            const bool active = IsTaskbarShellSurface(hwnd);
+            const bool changed = active != cache.shellSurfaceActive;
+            cache.shellSurfaceActive = active;
+            shellChanged |= changed;
+            if (!visible && !active) {
+                HideBackdropWindow(cache);
+                continue;
+            }
+            bool regionLost = false;
+            if (visible && cache.initialized && !cache.isFullscreen) {
+                HRGN region = CreateRectRgn(0, 0, 0, 0);
+                if (region) {
+                    regionLost = GetWindowRgn(hwnd, region) == ERROR;
+                    DeleteObject(region);
+                    if (regionLost) cache.lastAppliedRgnSpans.clear();
+                }
+            }
+            const bool justAnimated = (cache.app.animating || cache.tray.animating) &&
+                GetTickCount64() - cache.lastPresentedMs < 50;
+            if (changed || regionLost || (!justAnimated && (g_materialMode != 0 || IsWindowVisible(cache.backdropHwnd)))) {
+                ApplyDockRegion(hwnd, cache);
             }
         }
-        PublishNativeGlassLayout(layout);
-        const bool ready = useNativeGlass && g_nativeGlassProcess &&
-            WaitForSingleObject(g_nativeGlassProcess, 0) == WAIT_TIMEOUT &&
-            GetFileAttributesW((g_nativeGlassLayout + L".ready").c_str()) != INVALID_FILE_ATTRIBUTES;
-        const bool readyChanged = g_nativeGlassReady.exchange(ready, std::memory_order_acq_rel) != ready;
-        if (readyChanged) ApplyMaterialMode();
-        if (!IsEnabled() || m_animTimerRunning ||
-            (!readyChanged && g_materialMode != kLiquidGlassMaterial && g_materialMode != kMicaMaterial)) return;
-        for (auto& [hwnd, cache] : m_caches) {
-            if (IsWindowVisible(hwnd)) ApplyDockRegion(hwnd, cache);
-        }
+        if (shellChanged || foregroundChanged) ApplyMaterialMode();
+        if (shellChanged) RequestAsyncRefresh(false);
     }
 
     void OnAnimationTick() {
@@ -666,6 +675,7 @@ public:
                 continue;
             }
 
+            if (!cache.app.animating && !cache.tray.animating && !cache.app.hasPhase2) continue;
             bool barMoving = false;
             auto stepGroup = [&](IslandGroupState& grp) {
                 if (!grp.animating) return;
@@ -680,6 +690,11 @@ public:
                 const float elapsed = static_cast<float>(nowQpc.QuadPart - grp.animStartQpc.QuadPart) /
                                       static_cast<float>(freq);
                 const float u = std::clamp(elapsed / grp.animDurationSec, 0.0f, 1.0f);
+                if (u >= 1.0f) {
+                    SyncGroupToTarget(grp);
+                    grp.animating = false;
+                    return;
+                }
                 const float e = EvalFluentBezier(u);
 
                 for (size_t i = 0; i < count; ++i) {
@@ -691,12 +706,7 @@ public:
                     grp.current[i].right = sR + (tR - sR) * e;
                 }
 
-                if (u >= 1.0f) {
-                    SyncGroupToTarget(grp);
-                    grp.animating = false;
-                } else {
-                    barMoving = true;
-                }
+                barMoving = true;
             };
 
             stepGroup(cache.app);
@@ -710,14 +720,13 @@ public:
                 if (cache.app.animating) barMoving = true;
             }
 
-            ApplyDockRegion(hwndTaskbar, cache);
+            ApplyDockRegion(hwndTaskbar, cache, true);
 
             if (barMoving) {
                 anyAnimating = true;
             }
         }
 
-        if (g_materialMode == kMicaMaterial) OnGlassRefresh();
         if (!anyAnimating) {
             StopAnimationTimer();
         }
@@ -730,7 +739,7 @@ public:
         }
 
         for (auto& [hwnd, cache] : m_caches) {
-            DestroyBackdropResources(cache);
+            DestroyBackdropResources(hwnd, cache);
             if (IsWindow(hwnd)) {
                 SetWindowRgn(hwnd, nullptr, TRUE);
                 RedrawWindow(hwnd, nullptr, nullptr,
@@ -972,7 +981,7 @@ private:
                     grp.hasPhase2 = m_sysAnimEnabled;
                     grp.lastMoveDir = newDir;
                     grp.lastMoveTickMs = now;
-                    needAnim = grp.animating;
+                    needAnim |= grp.animating;
                     if (!m_sysAnimEnabled) {
                         grp.pending = newSpans;
                         CommitGroupPending(grp, 0.0f);
@@ -987,7 +996,7 @@ private:
                     CommitGroupPending(grp, g_config.ScaledSec(g_config.openExpandDurationMs));
                     grp.lastMoveDir = newDir;
                     grp.lastMoveTickMs = now;
-                    needAnim = grp.animating;
+                    needAnim |= grp.animating;
                     return;
                 }
             }
@@ -1121,8 +1130,8 @@ private:
         }
 
         // Cache the image classification until the foreground process changes.
-        static DWORD cachedPid = 0;
-        static bool cachedSystemUi = false;
+        thread_local DWORD cachedPid = 0;
+        thread_local bool cachedSystemUi = false;
         if (foregroundPid != cachedPid) {
             cachedPid = foregroundPid;
             cachedSystemUi = false;
@@ -1135,6 +1144,7 @@ private:
                     filename = filename ? filename + 1 : image;
                     cachedSystemUi = _wcsicmp(filename, L"StartMenuExperienceHost.exe") == 0 ||
                                      _wcsicmp(filename, L"SearchHost.exe") == 0 ||
+                                     _wcsicmp(filename, L"ShellHost.exe") == 0 ||
                                      _wcsicmp(filename, L"ShellExperienceHost.exe") == 0;
                 }
                 CloseHandle(process);
@@ -1206,7 +1216,7 @@ private:
             if (m_workerStop.load(std::memory_order_acquire)) break;
 
             if (waitRes == WAIT_OBJECT_0) {
-                Sleep(g_config.workerCoalesceMs);
+                if (!m_pendingForceSnap.load(std::memory_order_acquire)) Sleep(g_config.workerCoalesceMs);
                 if (m_workerStop.load(std::memory_order_acquire)) break;
 
                 if (m_pendingExtendTrack.exchange(false, std::memory_order_acq_rel)) {
@@ -1272,6 +1282,52 @@ private:
         return true;
     }
 
+    static BOOL CALLBACK ContinueUnlessTaskbarXamlPopup(HWND popup, LPARAM owner) {
+        if (GetWindow(popup, GW_OWNER) != reinterpret_cast<HWND>(owner) ||
+            !IsWindowVisible(popup)) {
+            return TRUE;
+        }
+        wchar_t popupClass[64]{};
+        GetClassNameW(popup, popupClass, ARRAYSIZE(popupClass));
+        return wcscmp(popupClass, L"Xaml_WindowedPopupClass") != 0;
+    }
+
+    static bool HasVisibleTaskbarXamlPopup(HWND hwndTaskbar) {
+        return !EnumWindows(ContinueUnlessTaskbarXamlPopup, reinterpret_cast<LPARAM>(hwndTaskbar));
+    }
+
+    static bool IsWindowAbove(HWND candidate, HWND target) {
+        if (!candidate || !target) return false;
+        for (HWND cur = GetWindow(candidate, GW_HWNDNEXT); cur != nullptr; cur = GetWindow(cur, GW_HWNDNEXT)) {
+            if (cur == target) return true;
+        }
+        return false;
+    }
+
+    static bool IsTaskbarContextPopupActive(HWND taskbar) {
+        const HWND foreground = GetForegroundWindow();
+        if (foreground) {
+            DWORD foregroundPid = 0, taskbarPid = 0;
+            GetWindowThreadProcessId(foreground, &foregroundPid);
+            GetWindowThreadProcessId(taskbar, &taskbarPid);
+            if (foregroundPid && foregroundPid == taskbarPid) {
+                wchar_t name[64]{};
+                GetClassNameW(foreground, name, ARRAYSIZE(name));
+                if (wcscmp(name, L"Xaml_WindowedPopupClass") == 0 ||
+                    wcscmp(name, L"#32768") == 0) {
+                    return true;
+                }
+            }
+        }
+        return HasVisibleTaskbarXamlPopup(taskbar);
+    }
+
+    static bool IsTaskbarShellSurface(HWND taskbar) {
+        const HWND foreground = GetForegroundWindow();
+        if (IsShellOverview(foreground, taskbar)) return true;
+        return IsTaskbarContextPopupActive(taskbar);
+    }
+
     static std::vector<TaskbarSnapshot> CaptureAllTaskbarSnapshots(
         IUIAutomation* uia,
         IUIAutomationCondition* cond,
@@ -1297,8 +1353,11 @@ private:
             snap.barRect = barRect;
             snap.dpiScale = dpiScale;
 
+            if (IsTaskbarShellSurface(hwndTaskbar)) continue;
             CollectSplitSpansWorker(uia, cond, cacheReq, hwndTaskbar, barRect, dpiScale, snap);
             if (snap.appSpans.empty() && snap.traySpans.empty()) continue;
+            // The shell can publish incomplete taskbar geometry during its transitions.
+            if (IsTaskbarShellSurface(hwndTaskbar)) continue;
 
             result.push_back(std::move(snap));
         }
@@ -1310,7 +1369,6 @@ private:
         int left = 0;
         int right = 0;
         std::wstring id;
-        std::wstring desc;
     };
 
     static void CollectSplitSpansWorker(
@@ -1333,7 +1391,7 @@ private:
         std::vector<RawItem> rawItems;
         bool hasRightTrayItems = false;
 
-        auto tryAddItemRect = [&](const RECT& rc, bool enforceMaxW, const std::wstring& id, const std::wstring& desc) {
+        auto tryAddItemRect = [&](const RECT& rc, bool enforceMaxW, const wchar_t* id) {
             const int w = rc.right - rc.left;
             const int h = rc.bottom - rc.top;
             if (w < minItemW || h < minItemH || h > maxItemH) return;
@@ -1349,7 +1407,7 @@ private:
             int localLeft  = std::clamp<int>(rc.left  - barRect.left, 0, barW);
             int localRight = std::clamp<int>(rc.right - barRect.left, 0, barW);
             if (localRight - localLeft >= minItemW) {
-                rawItems.push_back({ localLeft, localRight, id, desc });
+                rawItems.push_back({ localLeft, localRight, id });
                 if (localLeft > barW / 2) {
                     hasRightTrayItems = true;
                 }
@@ -1383,14 +1441,10 @@ private:
                         swprintf(idBuf, 224, L"%ls|%ls",
                                  bCls ? bCls : L"", bName ? bName : L"");
 
-                        wchar_t buf[256]{};
-                        swprintf(buf, 256, L"%ls|%ls[%ld,%ld]",
-                                 bCls ? bCls : L"", bName ? bName : L"",
-                                 rc.left - barRect.left, rc.right - barRect.left);
                         if (bCls) SysFreeString(bCls);
                         if (bName) SysFreeString(bName);
 
-                        tryAddItemRect(rc, true, idBuf, buf);
+                        tryAddItemRect(rc, true, idBuf);
                     }
                 }
             }
@@ -1401,7 +1455,7 @@ private:
                 if (IsWindowVisible(trayNotify)) {
                     RECT trayRc{};
                     if (GetWindowRect(trayNotify, &trayRc)) {
-                        tryAddItemRect(trayRc, false, L"TrayNotifyWnd", L"TrayNotifyWnd");
+                        tryAddItemRect(trayRc, false, L"TrayNotifyWnd");
                     }
                 }
             }
@@ -1423,13 +1477,12 @@ private:
         struct Cluster {
             int left = 0;
             int right = 0;
-            std::wstring leftDesc;
             std::wstring rightId;
         };
         std::vector<Cluster> merged;
         for (const auto& item : rawItems) {
             if (merged.empty() || item.left - merged.back().right > mergeGap) {
-                merged.push_back({ item.left, item.right, item.desc, item.id });
+                merged.push_back({ item.left, item.right, item.id });
             } else {
                 if (item.right >= merged.back().right) {
                     merged.back().right = item.right;
@@ -1479,69 +1532,26 @@ private:
             if (!cache.backdropHwnd) return false;
         }
 
-        if (cache.backdropMemDc && cache.backdropDib && cache.dibW == barW && cache.dibH == barH) {
-            return true;
-        }
-
-        if (cache.backdropMemDc && cache.backdropOldBmp) {
-            SelectObject(cache.backdropMemDc, cache.backdropOldBmp);
-            cache.backdropOldBmp = nullptr;
-        }
-        if (cache.backdropDib) {
-            DeleteObject(cache.backdropDib);
-            cache.backdropDib = nullptr;
-        }
-        if (!cache.backdropMemDc) {
-            cache.backdropMemDc = CreateCompatibleDC(hdcScreen);
-            if (!cache.backdropMemDc) return false;
-        }
-
-        BITMAPINFO bmi{};
-        bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth       = barW;
-        bmi.bmiHeader.biHeight      = -barH;
-        bmi.bmiHeader.biPlanes      = 1;
-        bmi.bmiHeader.biBitCount    = 32;
-        bmi.bmiHeader.biCompression = BI_RGB;
-
-        void* bits = nullptr;
-        cache.backdropDib = CreateDIBSection(hdcScreen, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-        cache.backdropPixels = static_cast<uint32_t*>(bits);
-        if (!cache.backdropDib) return false;
-
-        cache.backdropOldBmp = SelectObject(cache.backdropMemDc, cache.backdropDib);
-        cache.dibW = barW;
-        cache.dibH = barH;
-        return true;
+        return cache.backdrop.Ensure(hdcScreen, barW, barH);
     }
 
     static void HideBackdropWindow(TaskbarCache& cache) {
+        cache.opticalProgress = 0.0f;
         if (cache.backdropHwnd && IsWindow(cache.backdropHwnd) && IsWindowVisible(cache.backdropHwnd)) {
             ShowWindow(cache.backdropHwnd, SW_HIDE);
         }
     }
 
-    static void DestroyBackdropResources(TaskbarCache& cache) {
+    static void DestroyBackdropResources(HWND taskbar, TaskbarCache& cache) {
+        {
+            std::lock_guard<std::mutex> lock(g_backdropRangeMutex);
+            g_backdropRanges.erase(taskbar);
+        }
         if (cache.backdropHwnd && IsWindow(cache.backdropHwnd)) {
             DestroyWindow(cache.backdropHwnd);
         }
         cache.backdropHwnd = nullptr;
 
-        if (cache.backdropMemDc && cache.backdropOldBmp) {
-            SelectObject(cache.backdropMemDc, cache.backdropOldBmp);
-            cache.backdropOldBmp = nullptr;
-        }
-        if (cache.backdropDib) {
-            DeleteObject(cache.backdropDib);
-            cache.backdropDib = nullptr;
-        }
-        if (cache.backdropMemDc) {
-            DeleteDC(cache.backdropMemDc);
-            cache.backdropMemDc = nullptr;
-        }
-        cache.dibW = 0;
-        cache.dibH = 0;
-        cache.backdropPixels = nullptr;
     }
 
     HRGN BuildDockRegionFromAnimated(
@@ -1552,7 +1562,7 @@ private:
 
         const float W        = static_cast<float>(barW);
         const float H        = static_cast<float>(barH);
-        const float rgnInset = 0.5f * dpiScale;
+        const float rgnInset = 2.4f * dpiScale;
         const float yTop     = std::clamp(g_config.dockMarginTop * dpiScale, 0.0f, H * 0.20f) + rgnInset;
         const float yBot     = H - std::clamp(g_config.dockMarginBottom * dpiScale, 0.0f, H * 0.20f) - rgnInset;
 
@@ -1562,7 +1572,7 @@ private:
             if (L > 0.5f)     L += rgnInset;
             if (R < W - 0.5f) R -= rgnInset;
             if (R - L < 4.0f) continue;
-            AppendDockIslandToPath(path, L, R, W, dpiScale, yTop, yBot);
+            AppendDockIslandToPath(path, L, R, W, dpiScale, yTop, yBot, rgnInset - 0.5f * dpiScale);
         }
 
         Gdiplus::Region gdiRegion(&path);
@@ -1578,15 +1588,6 @@ private:
     }
 
     // 渲染 Dock 悬浮圆角胶囊（应用区四角圆角 + 状态栏左侧双圆角右侧贴边）
-    // Rounded-rectangle distance field, in physical pixels.
-    static float GlassDistance(float x, float y, float left, float top, float right, float bottom, float radius) {
-        const float qx = std::abs(x - (left + right) * 0.5f) - (right - left) * 0.5f + radius;
-        const float qy = std::abs(y - (top + bottom) * 0.5f) - (bottom - top) * 0.5f + radius;
-        const float dx = std::max(qx, 0.0f);
-        const float dy = std::max(qy, 0.0f);
-        return std::sqrt(dx * dx + dy * dy) + std::min(std::max(qx, qy), 0.0f) - radius;
-    }
-
     static float GlassSmoothStep(float from, float to, float value) {
         const float t = std::clamp((value - from) / (to - from), 0.0f, 1.0f);
         return t * t * (3.0f - 2.0f * t);
@@ -1594,15 +1595,49 @@ private:
 
     // Port of the refraction and lighting equations in LiquidGlassWinUI's
     // LiquidGlass.hlsl (MIT). Distances here are physical pixels.
-    static float GlassRefraction(float depth, float bezel) {
-        constexpr float refractiveIndex = 1.4f;
+    static float GlassRefraction(float depth, float bezel, float ior) {
+        if (ior <= 1.001f) return 0.0f;
         const float proximity = std::clamp(1.0f - depth / bezel, 0.0f, 0.985f);
-        const float incidence = std::asin(proximity * proximity);
-        const float transmission = std::asin(std::sin(incidence) / refractiveIndex);
-        return std::tan(incidence - transmission);
+        // tan(incidence - transmission), using Snell's law directly.
+        const float sinI = proximity * proximity, sinT = sinI / ior;
+        const float cosI = std::sqrt(1.0f - sinI * sinI), cosT = std::sqrt(1.0f - sinT * sinT);
+        return (sinI * cosT - cosI * sinT) / (cosI * cosT + sinI * sinT);
     }
 
-    void DrawGlassRefraction(HWND taskbar, TaskbarCache& cache, HDC screen,
+    static void UpdateDewBackdropRange(HWND taskbar, const std::vector<AnimatedSpan>& spans,
+                                       const uint32_t* row, int offsetX, int sampleW) {
+        BackdropRange range{1.0f, 0.0f};
+        for (const auto& span : spans) {
+            const int begin = std::clamp(offsetX + static_cast<int>(span.left), 0, sampleW);
+            const int end = std::clamp(offsetX + static_cast<int>(std::ceil(span.right)), 0, sampleW);
+            // Average small neighborhoods so a single bright pixel cannot change the whole tint.
+            for (int x = begin; x < end;) {
+                const int limit = std::min(end, x + 48);
+                float sum = 0.0f;
+                int count = 0;
+                for (int sx = x; sx < limit; sx += 6) {
+                    const uint32_t p = row[sx];
+                    sum += 0.2126f * ((p >> 16) & 255) + 0.7152f * ((p >> 8) & 255) + 0.0722f * (p & 255);
+                    ++count;
+                }
+                const float luma = sum / (255.0f * count);
+                range.darkest = std::min(range.darkest, luma);
+                range.brightest = std::max(range.brightest, luma);
+                x = limit;
+            }
+        }
+        if (range.darkest > range.brightest) return;
+        {
+            std::lock_guard<std::mutex> lock(g_backdropRangeMutex);
+            auto& previous = g_backdropRanges[taskbar];
+            if (std::abs(range.brightest - previous.brightest) < 0.05f &&
+                std::abs(range.darkest - previous.darkest) < 0.05f) return;
+            previous = range;
+        }
+        ApplyMaterialMode();
+    }
+
+    void DrawMaterialSurface(HWND taskbar, TaskbarCache& cache, HDC screen,
                              const std::vector<AnimatedSpan>& spans, int width, int height) {
         MONITORINFO monitor{sizeof(MONITORINFO), {}, {}, 0};
         if (!GetMonitorInfoW(MonitorFromWindow(taskbar, MONITOR_DEFAULTTONEAREST), &monitor)) return;
@@ -1611,34 +1646,78 @@ private:
         const int y0 = std::max(monitor.rcMonitor.top, cache.barRect.top - padding);
         const int sampleW = std::min(monitor.rcMonitor.right, cache.barRect.right + padding) - x0;
         const int sampleH = std::min(monitor.rcMonitor.bottom, cache.barRect.bottom + padding) - y0;
-        if (sampleW <= 0 || sampleH <= 0 || !cache.backdropPixels) return;
+        if (sampleW <= 0 || sampleH <= 0 || !cache.backdrop.pixels) return;
 
-        BITMAPINFO info{};
-        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        info.bmiHeader.biWidth = sampleW;
-        info.bmiHeader.biHeight = -sampleH;
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        info.bmiHeader.biCompression = BI_RGB;
-        HDC source = CreateCompatibleDC(screen);
-        if (!source) return;
-        void* raw = nullptr;
-        HBITMAP capture = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &raw, nullptr, 0);
-        if (!capture || !raw) {
-            if (capture) DeleteObject(capture);
-            DeleteDC(source);
-            return;
-        }
-        HGDIOBJ previous = SelectObject(source, capture);
-        if (previous && previous != HGDI_ERROR && BitBlt(source, 0, 0, sampleW, sampleH, screen, x0, y0, SRCCOPY)) {
-            GdiFlush();
-            const auto* pixels = static_cast<const uint32_t*>(raw);
+        const bool dew = g_materialMode == kDewGlassMaterial;
+        const bool liquid = dew || g_materialMode == kLiquidGlassMaterial;
+        // Shell menus can overlap the sample area while their transitions run.
+        const bool captured = liquid && !cache.shellSurfaceActive &&
+            cache.sampling.Ensure(screen, sampleW, sampleH) &&
+            BitBlt(cache.sampling.dc, 0, 0, sampleW, sampleH, screen, x0, y0, SRCCOPY);
+        if (captured) GdiFlush();
+        {
+            const auto* pixels = cache.sampling.pixels;
             const float dpi = cache.dpiScale;
             const float inset = 0.5f * dpi;
             const float h = static_cast<float>(height);
             const float top = std::clamp(g_config.dockMarginTop * dpi, 0.0f, h * 0.20f) + inset;
             const float bottom = h - std::clamp(g_config.dockMarginBottom * dpi, 0.0f, h * 0.20f) - inset;
-            const float bezel = std::min(5.5f * dpi, (bottom - top) * 0.18f);
+            const bool transparentMode = (g_materialMode == 2);
+            const bool micaMode = (g_materialMode == kMicaMaterial);
+            const float targetOptical = 1.0f;
+            if (cache.opticalProgress < targetOptical) {
+                cache.opticalProgress = std::min(targetOptical, cache.opticalProgress + 0.18f);
+            } else if (cache.opticalProgress > targetOptical) {
+                cache.opticalProgress = std::max(targetOptical, cache.opticalProgress - 0.18f);
+            }
+            const float ior = 1.0f + 0.45f * cache.opticalProgress;
+            const float r0 = (ior - 1.0f) / (ior + 1.0f);
+            const float f0 = r0 * r0;
+            float ambientLuma = 0.5f;
+            if (captured && pixels && sampleW > 0 && sampleH > 2) {
+                double sum = 0.0;
+                int count = 0;
+                for (int sx = 0; sx < sampleW; sx += 8) {
+                    const uint32_t p = pixels[static_cast<size_t>(sampleW) + sx];
+                    const float b = static_cast<float>(p & 0xffu) / 255.0f;
+                    const float g = static_cast<float>((p >> 8) & 0xffu) / 255.0f;
+                    const float r = static_cast<float>((p >> 16) & 0xffu) / 255.0f;
+                    sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    ++count;
+                }
+                if (count > 0) {
+                    ambientLuma = std::clamp(static_cast<float>(sum / count), 0.0f, 1.0f);
+                }
+            }
+            if (dew && captured) {
+                // Sample outside the taskbar, including when it is docked at the top.
+                const int margin = cache.barRect.top - y0;
+                const int sampleY = margin > 0 ? margin - 1 : cache.barRect.bottom - y0;
+                if (sampleY >= 0 && sampleY < sampleH) {
+                    UpdateDewBackdropRange(taskbar, spans, pixels + static_cast<size_t>(sampleY) * sampleW,
+                                           cache.barRect.left - x0, sampleW);
+                }
+            }
+            const float brightBoost = 1.0f - 0.15f * ambientLuma;
+            const float shadowBoost = 0.90f + 0.25f * ambientLuma;
+            const float flow = static_cast<float>(std::sin(static_cast<double>(GetTickCount64()) * 0.0012));
+
+            const float bezelDip = dew ? 5.5f : (liquid ? 7.0f : 3.5f);
+            const float bezel = std::min(bezelDip * dpi, (bottom - top) * 0.45f);
+            const float rimScale = std::min(dpi, bezel / 3.25f);
+            float surfaceOpacity = 0.0f;
+            if (transparentMode) {
+                surfaceOpacity = cache.shellSurfaceActive ? 0.04f : 0.0f;
+            } else if (micaMode) {
+                surfaceOpacity = cache.shellSurfaceActive ? 0.04f : 0.0f;
+            } else if (liquid) {
+                surfaceOpacity = cache.shellSurfaceActive ? 0.05f : 0.0f;
+            } else {
+                surfaceOpacity = cache.shellSurfaceActive ? 0.12f : 0.05f;
+            }
+            constexpr float surfaceColor = 0.18f;
+            const uint32_t surface = (static_cast<uint32_t>(surfaceOpacity * 255.0f + 0.5f) << 24) |
+                (static_cast<uint32_t>(surfaceColor * surfaceOpacity * 255.0f + 0.5f) * 0x010101u);
             for (const auto& span : spans) {
                 const float left = std::round(span.left) + inset;
                 const float right = std::round(span.right) - inset;
@@ -1647,26 +1726,36 @@ private:
                                                (right - left) * 0.45f, (bottom - top) * 0.48f});
                 const float shapeLeft = span.left <= 0.5f ? -radius : left;
                 const float shapeRight = span.right >= width - 0.5f ? width + radius : right;
-                auto distance = [&](float x, float y) {
-                    return GlassDistance(x, y, shapeLeft, top, shapeRight, bottom, radius);
-                };
+                const float midX = (shapeLeft + shapeRight) * 0.5f;
+                const float midY = (top + bottom) * 0.5f;
+                const float halfCoreW = (shapeRight - shapeLeft) * 0.5f - radius;
+                const float halfCoreH = (bottom - top) * 0.5f - radius;
+                const int firstX = std::max(0, static_cast<int>(std::floor(left)));
+                const int endX = std::min(width, static_cast<int>(std::ceil(right)));
                 for (int y = std::max(0, static_cast<int>(std::floor(top))); y < std::min(height, static_cast<int>(std::ceil(bottom))); ++y) {
-                    for (int x = std::max(0, static_cast<int>(std::floor(left))); x < std::min(width, static_cast<int>(std::ceil(right))); ++x) {
-                        // Skip the center before evaluating distance. It contains the original taskbar icons.
-                        if (y + 0.5f > top + radius + bezel && y + 0.5f < bottom - radius - bezel &&
-                            x + 0.5f > shapeLeft + radius + bezel && x + 0.5f < shapeRight - radius - bezel) continue;
-                        const float px = x + 0.5f, py = y + 0.5f;
-                        const float depth = -distance(px, py);
-                        if (depth <= 0.0f || depth >= bezel) continue;
-                        const float fade = 1.0f - depth / bezel;
+                    const float py = y + 0.5f;
+                    const float qy = std::abs(py - midY) - halfCoreH;
+                    const float signY = std::copysign(1.0f, py - midY);
+                    auto* row = cache.backdrop.pixels + static_cast<size_t>(y) * width;
+                    for (int x = firstX; x < endX; ++x) {
+                        const float px = x + 0.5f;
+                        const float qx = std::abs(px - midX) - halfCoreW;
+                        // Straight sides have an axis normal. Only the corner arc needs a length.
+                        const bool arc = qx > 0.0f && qy > 0.0f;
+                        const float radial = arc ? std::sqrt(qx * qx + qy * qy) : std::max(qx, qy);
+                        const float depth = radius - radial;
+                        auto& destination = row[x];
+                        if (depth <= -0.5f) continue;
+                        if (depth >= bezel) {
+                            destination = surface;
+                            continue;
+                        }
+                        const float fade = 1.0f - std::max(depth, 0.0f) / bezel;
                         const float edgeFade = GlassSmoothStep(0.0f, 1.0f, fade);
-                        const float bend = GlassRefraction(depth, bezel);
-                        float nx = distance(px + 0.5f, py) - distance(px - 0.5f, py);
-                        float ny = distance(px, py + 0.5f) - distance(px, py - 0.5f);
-                        const float normal = std::sqrt(nx * nx + ny * ny);
-                        if (normal < 0.1f) continue;
-                        nx /= normal;
-                        ny /= normal;
+                        const float bend = captured ? GlassRefraction(std::max(depth, 0.0f), bezel, ior) : 0.0f;
+                        const float signX = std::copysign(1.0f, px - midX);
+                        const float nx = arc ? signX * qx / radial : (qx > qy ? signX : 0.0f);
+                        const float ny = arc ? signY * qy / radial : (qx > qy ? 0.0f : signY);
                         // Read just outside the cropped contour, never through the native icons or our overlay.
                         const float reach = depth + (2.0f + 2.8f * bend) * dpi;
                         const auto sample = [&](float offset, unsigned shift) {
@@ -1687,31 +1776,64 @@ private:
                         const float localX = px + nx * reach;
                         const float localY = py + ny * reach;
                         const float safeBottom = static_cast<float>(y0 + sampleH - cache.barRect.top - 1);
-                        const float captureFade = GlassSmoothStep(0.0f, 3.0f * dpi, localY) *
+                        const float captureFade = GlassSmoothStep(0.0f, 3.0f * dpi, localY + cache.barRect.top - y0) *
                             GlassSmoothStep(0.0f, 2.0f * dpi, safeBottom - localY) *
                             GlassSmoothStep(0.0f, 2.0f * dpi, localX + cache.barRect.left - x0) *
                             GlassSmoothStep(0.0f, 2.0f * dpi, x0 + sampleW - cache.barRect.left - localX - 1);
                         const float coverage = GlassSmoothStep(0.0f, 1.2f * dpi, depth);
-                        const float refractionAlpha = edgeFade * coverage * captureFade * 0.36f;
-                        const float dispersion = std::min(1.2f, bend * 0.65f) * dpi * edgeFade;
-                        uint32_t premultiplied = static_cast<uint32_t>(refractionAlpha * 255.0f + 0.5f) << 24;
+                        const float refractionAlpha = captured ? edgeFade * coverage * captureFade * (0.34f * cache.opticalProgress) : 0.0f;
+                        const float dispersion = std::min(0.45f, bend * 0.32f) * dpi * edgeFade;
+                        const float f2 = edgeFade * edgeFade;
+                        const float fresnel = f0 + (1.0f - f0) * (f2 * f2 * edgeFade);
+                        // Physically-based glass edge: ambient-adapted contact shadow + smooth Fresnel specular rim.
+                        const float edgeCoverage = GlassSmoothStep(-0.5f, 0.5f, depth);
+                        const float topLight = std::clamp(-ny * 0.88f - nx * (0.18f + 0.08f * flow), 0.0f, 1.0f);
+                        const float bottomShadow = std::clamp(ny * 0.85f + nx * 0.15f, 0.0f, 1.0f);
+                        const float outerRim = edgeCoverage *
+                            (1.0f - GlassSmoothStep(0.25f * rimScale, 0.95f * rimScale, depth)) *
+                            (0.22f + 0.16f * bottomShadow) * shadowBoost;
+                        const float innerRim = GlassSmoothStep(0.35f * rimScale, 0.90f * rimScale, depth) *
+                            (1.0f - GlassSmoothStep(1.15f * rimScale, 2.40f * rimScale, depth));
+                        const float outlineHighlight = innerRim * (0.28f + 0.32f * topLight) *
+                            (0.55f + 0.45f * cache.opticalProgress) * brightBoost;
+                        const float glassSheen = liquid
+                            ? coverage * f2 * edgeFade * (0.04f + 0.22f * topLight + 0.16f * fresnel) * brightBoost * cache.opticalProgress
+                            : 0.0f;
+                        float highlight = outlineHighlight + glassSheen * (1.0f - outlineHighlight);
+                        if (dew) {
+                            // A broad upper-left softbox and a smaller lower-right return.
+                            // Both reflections travel around the curved ends of each island.
+                            const float u = std::clamp((px - left) / (right - left), 0.0f, 1.0f);
+                            const float key = std::max(0.0f, -0.52f * nx - 0.85f * ny);
+                            const float bounce = std::max(0.0f, 0.75f * nx + 0.66f * ny);
+                            const float keyLight = key * key * (1.0f - GlassSmoothStep(0.08f, 0.82f, u));
+                            const float returnLight = bounce * bounce * GlassSmoothStep(0.45f, 0.96f, u);
+                            const float light = 0.12f + 0.68f * keyLight + 0.48f * returnLight;
+                            const float lip = edgeCoverage * (1.0f - GlassSmoothStep(0.32f * dpi, 1.90f * dpi, depth));
+                            highlight = (lip * light + innerRim * 0.16f * keyLight +
+                                coverage * f2 * 0.18f * returnLight) * brightBoost;
+                        }
+                        const float shadowWeight = outerRim * (1.0f - highlight);
+                        const float colorWeight = refractionAlpha * (1.0f - highlight - shadowWeight);
+                        const float edgeAlpha = highlight + shadowWeight + colorWeight;
+                        const float surfaceWeight = surfaceOpacity * edgeCoverage * (1.0f - edgeAlpha);
+                        const float alpha = edgeAlpha + surfaceWeight;
+                        uint32_t premultiplied = static_cast<uint32_t>(alpha * 255.0f + 0.5f) << 24;
                         for (const auto shift : {0u, 8u, 16u}) {
                             const float offset = reach + (shift == 0 ? -dispersion : (shift == 16 ? dispersion : 0.0f));
-                            const float color = sample(offset, shift) * refractionAlpha;
+                            const float color = surfaceColor * surfaceWeight + highlight * 0.98f + shadowWeight * 0.055f +
+                                (colorWeight > 0.0f ? sample(offset, shift) * colorWeight : 0.0f);
                             premultiplied |= static_cast<uint32_t>(color * 255.0f + 0.5f) << shift;
                         }
-                        cache.backdropPixels[static_cast<size_t>(y) * width + x] = premultiplied;
+                        destination = premultiplied;
                     }
                 }
             }
         }
-        if (previous && previous != HGDI_ERROR) SelectObject(source, previous);
-        DeleteObject(capture);
-        DeleteDC(source);
     }
 
-    void ApplyDockRegion(HWND hwndTaskbar, TaskbarCache& cache) {
-        cache.isFullscreen = IsMonitorFullscreenOccupied(hwndTaskbar);
+    void ApplyDockRegion(HWND hwndTaskbar, TaskbarCache& cache, bool layoutOnly = false) {
+        cache.isFullscreen = !cache.shellSurfaceActive && IsMonitorFullscreenOccupied(hwndTaskbar);
         if (cache.isFullscreen) {
             HideBackdropWindow(cache);
             return;
@@ -1722,13 +1844,15 @@ private:
         if (barW <= 0 || barH <= 0) return;
 
         // 合并应用区与状态栏区的当前动画帧
-        std::vector<AnimatedSpan> allAnimated;
+        auto& allAnimated = cache.renderSpans;
+        allAnimated.clear();
         allAnimated.reserve(cache.app.current.size() + cache.tray.current.size());
         allAnimated.insert(allAnimated.end(), cache.app.current.begin(), cache.app.current.end());
         allAnimated.insert(allAnimated.end(), cache.tray.current.begin(), cache.tray.current.end());
         if (allAnimated.empty()) return;
 
-        std::vector<HorizontalSpan> roundedSpans;
+        auto& roundedSpans = cache.roundedSpans;
+        roundedSpans.clear();
         roundedSpans.reserve(allAnimated.size());
         for (const auto& s : allAnimated) {
             roundedSpans.push_back({
@@ -1737,18 +1861,21 @@ private:
             });
         }
         // The window region keeps the space outside the Dock transparent in every material mode.
-        if (!(roundedSpans == cache.lastAppliedRgnSpans)) {
+        const bool sameShape = roundedSpans == cache.lastAppliedRgnSpans;
+        if (layoutOnly && sameShape && cache.opticalProgress >= 1.0f &&
+            IsWindowVisible(cache.backdropHwnd)) return;
+        if (IsWindowVisible(hwndTaskbar) && !sameShape) {
             HRGN region = BuildDockRegionFromAnimated(barW, barH, allAnimated, cache.dpiScale);
             if (region) {
                 if (SetWindowRgn(hwndTaskbar, region, TRUE)) {
-                    cache.lastAppliedRgnSpans = std::move(roundedSpans);
+                    cache.lastAppliedRgnSpans.swap(roundedSpans);
                 } else {
                     DeleteObject(region);
                 }
             }
         }
 
-        if (g_materialMode != kLiquidGlassMaterial) {
+        if (g_materialMode == 0) {
             HideBackdropWindow(cache);
             return;
         }
@@ -1760,21 +1887,24 @@ private:
             return;
         }
 
-        if (cache.backdropPixels) {
+        if (cache.backdrop.pixels) {
             GdiFlush();
-            std::fill_n(cache.backdropPixels, static_cast<size_t>(barW) * barH, 0u);
+            std::fill_n(cache.backdrop.pixels, static_cast<size_t>(barW) * barH, 0u);
         }
-        DrawGlassRefraction(hwndTaskbar, cache, screen, allAnimated, barW, barH);
+        DrawMaterialSurface(hwndTaskbar, cache, screen, allAnimated, barW, barH);
 
         POINT location{cache.barRect.left, cache.barRect.top};
         POINT origin{};
         SIZE size{barW, barH};
         BLENDFUNCTION blending{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-        if (UpdateLayeredWindow(cache.backdropHwnd, screen, &location, &size, cache.backdropMemDc,
+        if (UpdateLayeredWindow(cache.backdropHwnd, screen, &location, &size, cache.backdrop.dc,
                                 &origin, 0, &blending, ULW_ALPHA)) {
-            // Keep the effect above the taskbar even when Explorer raises a shell surface.
-            SetWindowPos(cache.backdropHwnd, HWND_TOPMOST, location.x, location.y, barW, barH,
-                         SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
+            cache.lastPresentedMs = GetTickCount64();
+            if (!IsWindowVisible(cache.backdropHwnd)) {
+                SetWindowPos(cache.backdropHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                             SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER |
+                             SWP_NOMOVE | SWP_NOSIZE);
+            }
         }
         ReleaseDC(nullptr, screen);
     }
@@ -1916,6 +2046,7 @@ public:
 
 private:
     HWND m_msgHwnd = nullptr;
+    HWND m_lastForeground = nullptr;
     HINSTANCE m_hInstance = nullptr;
     ULONG_PTR m_gdiplusToken = 0;
     LARGE_INTEGER m_qpcFreq{};
@@ -1990,21 +2121,44 @@ static HANDLE g_materialStop = nullptr;
 static std::thread g_materialWorker;
 
 static HRESULT SetNativeTaskbarMaterial(TaskbarAppearanceService& service, HWND taskbar, int mode) {
+    DWORD lightTheme = 0;
+    DWORD size = sizeof(lightTheme);
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                 L"SystemUsesLightTheme", RRF_RT_REG_DWORD, nullptr, &lightTheme, &size);
+    const UINT tint = lightTheme ? 0x00F7F4F0 : 0x002B2724;
+    const auto withOpacity = [tint](UINT opacity) { return tint | (opacity << 24); };
     HRESULT result = E_INVALIDARG;
     switch (mode) {
         case 0: result = service.ReturnTaskbarToDefaultAppearance(taskbar); break;
-        case 1: result = service.SetTaskbarAppearance(taskbar, TaskbarBrush::Acrylic, 0x70695C54); break;
-        case 2: result = service.SetTaskbarAppearance(taskbar, TaskbarBrush::SolidColor, 0); break;
-        case 3: result = service.SetTaskbarBlur(taskbar, 0x345B493C, 10.0f); break;
-        case kLiquidGlassMaterial:
-            // Keep the tint in Explorer's background so icons retain their native color.
-            result = service.SetTaskbarBlur(taskbar, 0x22443730, 1.93f);
+        case 1: result = service.SetTaskbarAppearance(taskbar, TaskbarBrush::Acrylic, withOpacity(0x78)); break;
+        case 2: result = service.SetTaskbarAppearance(taskbar, TaskbarBrush::SolidColor, withOpacity(0x16)); break;
+        case 3: result = service.SetTaskbarBlur(taskbar, withOpacity(0x52), 14.0f); break;
+        case kLiquidGlassMaterial: {
+            // Crystal-clear optical glass base (~2px D2D sigma) paired with Fresnel rim & IOR refraction.
+            const UINT macTint = lightTheme ? 0x18FFFFFFu : 0x181C1E22u;
+            result = service.SetTaskbarBlur(taskbar, macTint, 6.0f);
             break;
-        case kMicaMaterial:
-            result = g_nativeGlassReady.load(std::memory_order_acquire)
-                ? service.SetTaskbarAppearance(taskbar, TaskbarBrush::SolidColor, 0)
-                : service.ReturnTaskbarToDefaultAppearance(taskbar);
+        }
+        case kDewGlassMaterial: {
+            // Keep theme-dependent contrast underneath native text and icons.
+            BackdropRange range;
+            {
+                std::lock_guard<std::mutex> lock(g_backdropRangeMutex);
+                const auto it = g_backdropRanges.find(taskbar);
+                if (it != g_backdropRanges.end()) range = it->second;
+            }
+            const float adverseLuma = lightTheme ? 1.0f - range.darkest : range.brightest;
+            const float t = std::clamp((adverseLuma - 0.30f) / 0.60f, 0.0f, 1.0f);
+            const UINT opacity = static_cast<UINT>(48.0f + (lightTheme ? 94.0f : 118.0f) * t * t * (3.0f - 2.0f * t));
+            const UINT tint = (opacity << 24) | (lightTheme ? 0x00FFF9F4u : 0x001F1914u);
+            result = service.SetTaskbarBlur(taskbar, tint, 12.0f);
             break;
+        }
+        case kMicaMaterial: {
+            const UINT macTint = lightTheme ? 0x28FFFFFFu : 0x241E1E1Eu;
+            result = service.SetTaskbarBlur(taskbar, macTint, 36.0f);
+            break;
+        }
     }
     if (FAILED(result)) return result;
     return service.SetTaskbarBorderVisibility(taskbar, TRUE);
@@ -2114,7 +2268,7 @@ static void LoadConfigFromIni() {
     const std::wstring ini = GetIniPath();
     if (ini.empty() || GetFileAttributesW(ini.c_str()) == INVALID_FILE_ATTRIBUTES) return;
 
-    g_materialMode = std::clamp<int>(GetPrivateProfileIntW(L"BeautyBar", L"TaskbarMaterial", 0, ini.c_str()), 0, kMicaMaterial);
+    g_materialMode = std::clamp<int>(GetPrivateProfileIntW(L"BeautyBar", L"TaskbarMaterial", 0, ini.c_str()), 0, kDewGlassMaterial);
     const int padLR = std::clamp<int>(GetPrivateProfileIntW(L"BeautyBar", L"PaddingLR", 8, ini.c_str()), 2, 24);
     g_config.islandPaddingLeft   = static_cast<float>(padLR);
     g_config.islandPaddingRight  = static_cast<float>(padLR);
@@ -2346,12 +2500,21 @@ static void SyncSettingsControlsFromConfig(HWND hwnd) {
     SendDlgItemMessageW(hwnd, SettingsUiIds::CHK_ENABLE, BM_SETCHECK, enabled ? BST_CHECKED : BST_UNCHECKED, 0);
     SendDlgItemMessageW(hwnd, SettingsUiIds::CHK_TASKVIEW, BM_SETCHECK, g_config.enableTaskViewClick ? BST_CHECKED : BST_UNCHECKED, 0);
     SendDlgItemMessageW(hwnd, SettingsUiIds::CMB_MATERIAL, CB_SETCURSEL, g_materialMode, 0);
-    SendDlgItemMessageW(hwnd, SettingsUiIds::CMB_AUTOSTART, CB_SETCURSEL, SUCCEEDED(PriorityStartupTask(-1)) ? 2 : (IsAutoStartEnabled() ? 1 : 0), 0);
+
 
     SetDlgItemInt(hwnd, SettingsUiIds::EDT_RADIUS, static_cast<UINT>(std::lround(g_config.dockCornerRadius)), FALSE);
     SetDlgItemInt(hwnd, SettingsUiIds::EDT_PADDING, static_cast<UINT>(std::lround(g_config.islandPaddingLeft)), FALSE);
     SetDlgItemInt(hwnd, SettingsUiIds::EDT_MARGIN, static_cast<UINT>(std::lround(g_config.dockMarginTop)), FALSE);
     SetDlgItemInt(hwnd, SettingsUiIds::EDT_SPEED, static_cast<UINT>(g_config.animSpeedPct), FALSE);
+}
+
+static bool SelectMaterial(HWND owner, int material) {
+    const int previous = g_materialMode;
+    g_materialMode = material;
+    if (ApplyMaterialMode()) return true;
+    g_materialMode = previous;
+    MessageBoxW(owner, L"无法启动或更新随附的 TranslucentTB 材质组件。", L"BeautyBar", MB_OK | MB_ICONWARNING);
+    return false;
 }
 
 static void ApplySettingsFromControls(HWND hwnd) {
@@ -2370,14 +2533,7 @@ static void ApplySettingsFromControls(HWND hwnd) {
     g_config.enableTaskViewClick = (SendDlgItemMessageW(hwnd, SettingsUiIds::CHK_TASKVIEW, BM_GETCHECK, 0, 0) == BST_CHECKED);
 
     const LRESULT material = SendDlgItemMessageW(hwnd, SettingsUiIds::CMB_MATERIAL, CB_GETCURSEL, 0, 0);
-    if (material >= 0 && material <= kMicaMaterial) {
-        const int previousMode = g_materialMode;
-        g_materialMode = static_cast<int>(material);
-        if (!ApplyMaterialMode()) {
-            g_materialMode = previousMode;
-            MessageBoxW(hwnd, L"无法启动或更新随附的 TranslucentTB 材质组件。", L"BeautyBar", MB_OK | MB_ICONWARNING);
-        }
-    }
+    if (material >= 0 && material <= kDewGlassMaterial) SelectMaterial(hwnd, static_cast<int>(material));
     const LRESULT startup = SendDlgItemMessageW(hwnd, SettingsUiIds::CMB_AUTOSTART, CB_GETCURSEL, 0, 0);
     const bool priorityEnabled = SUCCEEDED(PriorityStartupTask(-1));
     HRESULT startupResult = S_OK;
@@ -2389,6 +2545,7 @@ static void ApplySettingsFromControls(HWND hwnd) {
         if (SUCCEEDED(startupResult)) SetAutoStartEnabled(startup == 1);
     }
     if (FAILED(startupResult)) {
+        PostMessageW(hwnd, AppIds::WM_READ_STARTUP, 0, 0);
         MessageBoxW(hwnd, L"任务计划程序无法保存启动方式，已保留原有设置。", L"BeautyBar", MB_OK | MB_ICONWARNING);
     }
     SaveConfigToIni();
@@ -2416,8 +2573,9 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         addCtrl(L"BUTTON", L"启用 BeautyBar 任务栏悬浮美化", BS_AUTOCHECKBOX | WS_TABSTOP, SettingsUiIds::CHK_ENABLE);
         addCtrl(L"BUTTON", L"点击透明空白区域打开任务视图 (Win+Tab)", BS_AUTOCHECKBOX | WS_TABSTOP, SettingsUiIds::CHK_TASKVIEW);
         addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, SettingsUiIds::CMB_MATERIAL);
-        for (const wchar_t* option : {L"Dock 内材质：Windows 默认", L"Dock 内材质：亚克力", L"Dock 内材质：透明", L"Dock 内材质：模糊", L"Dock 内材质：液态玻璃", L"Dock 内材质：高透云母"}) {
-            SendDlgItemMessageW(hwnd, SettingsUiIds::CMB_MATERIAL, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(option));
+        for (const wchar_t* name : kMaterialNames) {
+            const std::wstring label = std::wstring(L"Dock 内材质：") + name;
+            SendDlgItemMessageW(hwnd, SettingsUiIds::CMB_MATERIAL, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
         }
         addCtrl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, SettingsUiIds::CMB_AUTOSTART);
         for (const wchar_t* option : {L"开机启动：关闭", L"开机启动：普通", L"开机启动：登录时优先"}) {
@@ -2442,8 +2600,15 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 
         LayoutSettingsControls(hwnd, GetSettingsDpi(hwnd));
         SyncSettingsControlsFromConfig(hwnd);
+        EnableWindow(GetDlgItem(hwnd, SettingsUiIds::CMB_AUTOSTART), FALSE);
+        PostMessageW(hwnd, AppIds::WM_READ_STARTUP, 0, 0);
         return 0;
     }
+
+    case AppIds::WM_READ_STARTUP:
+        SendDlgItemMessageW(hwnd, SettingsUiIds::CMB_AUTOSTART, CB_SETCURSEL, SUCCEEDED(PriorityStartupTask(-1)) ? 2 : (IsAutoStartEnabled() ? 1 : 0), 0);
+        EnableWindow(GetDlgItem(hwnd, SettingsUiIds::CMB_AUTOSTART), TRUE);
+        return 0;
 
     case WM_DPICHANGED: {
         const UINT newDpi = HIWORD(wParam);
@@ -2475,6 +2640,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             g_config.enableTaskViewClick = def.enableTaskViewClick;
             SaveConfigToIni();
             SyncSettingsControlsFromConfig(hwnd);
+            SendMessageW(hwnd, AppIds::WM_READ_STARTUP, 0, 0);
             if (TaskbarBeautifier::s_instance && TaskbarBeautifier::s_instance->IsEnabled()) {
                 TaskbarBeautifier::s_instance->RequestAsyncRefresh(true, true);
             }
@@ -2580,6 +2746,17 @@ static void ShowTrayContextMenu(HWND hwnd) {
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMenu, MF_STRING | (enabled ? MF_CHECKED : MF_UNCHECKED),
                 AppIds::CMD_TOGGLE_ENABLE, L"启用任务栏美化");
+    HMENU materials = CreatePopupMenu();
+    if (materials) {
+        for (UINT i = 0; i < ARRAYSIZE(kMaterialNames); ++i) {
+            AppendMenuW(materials, MF_STRING, AppIds::CMD_MATERIAL_FIRST + i, kMaterialNames[i]);
+        }
+        CheckMenuRadioItem(materials, AppIds::CMD_MATERIAL_FIRST, AppIds::CMD_MATERIAL_FIRST + kDewGlassMaterial,
+                           AppIds::CMD_MATERIAL_FIRST + g_materialMode, MF_BYCOMMAND);
+        if (!AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(materials), L"Dock 材质")) DestroyMenu(materials);
+    }
+    AppendMenuW(hMenu, MF_STRING | (g_config.enableTaskViewClick ? MF_CHECKED : MF_UNCHECKED),
+                AppIds::CMD_TASKVIEW_CLICK, L"点击空白处打开任务视图");
     AppendMenuW(hMenu, MF_STRING, AppIds::CMD_FORCE_REFRESH, L"立即刷新布局");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMenu, MF_STRING, AppIds::CMD_EXIT, L"退出并恢复任务栏");
@@ -2624,6 +2801,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
 
     case WM_COMMAND:
+        if (LOWORD(wParam) >= AppIds::CMD_MATERIAL_FIRST &&
+            LOWORD(wParam) <= AppIds::CMD_MATERIAL_FIRST + kDewGlassMaterial) {
+            if (SelectMaterial(hwnd, LOWORD(wParam) - AppIds::CMD_MATERIAL_FIRST)) {
+                SaveConfigToIni();
+                if (g_settingsHwnd) SendDlgItemMessageW(g_settingsHwnd, SettingsUiIds::CMB_MATERIAL, CB_SETCURSEL, g_materialMode, 0);
+                if (TaskbarBeautifier::s_instance) TaskbarBeautifier::s_instance->OnGlassRefresh();
+            }
+            return 0;
+        }
         switch (LOWORD(wParam)) {
         case AppIds::CMD_OPEN_SETTINGS:
             ShowSettingsWindow(g_hInst);
@@ -2631,7 +2817,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         case AppIds::CMD_TOGGLE_ENABLE:
             if (TaskbarBeautifier::s_instance) {
                 TaskbarBeautifier::s_instance->ToggleEnabled();
+                if (g_settingsHwnd) CheckDlgButton(g_settingsHwnd, SettingsUiIds::CHK_ENABLE,
+                    TaskbarBeautifier::s_instance->IsEnabled() ? BST_CHECKED : BST_UNCHECKED);
             }
+            break;
+        case AppIds::CMD_TASKVIEW_CLICK:
+            g_config.enableTaskViewClick = !g_config.enableTaskViewClick;
+            if (g_settingsHwnd) CheckDlgButton(g_settingsHwnd, SettingsUiIds::CHK_TASKVIEW,
+                g_config.enableTaskViewClick ? BST_CHECKED : BST_UNCHECKED);
+            SaveConfigToIni();
             break;
         case AppIds::CMD_FORCE_REFRESH:
             if (TaskbarBeautifier::s_instance) {
@@ -2742,19 +2936,19 @@ int WINAPI wWinMain(
         return -1;
     }
 
+    StartMaterialBackend();
     TaskbarBeautifier beautifier;
     TaskbarBeautifier::s_instance = &beautifier;
 
     if (!beautifier.Initialize(hwnd, hInstance)) {
         DestroyWindow(hwnd);
+        StopMaterialBackend();
         CoUninitialize();
         CloseHandle(hMutex);
         return -1;
     }
 
     AddTrayIcon(hwnd);
-
-    StartMaterialBackend();
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -2764,7 +2958,6 @@ int WINAPI wWinMain(
 
     TaskbarBeautifier::s_instance = nullptr;
     CoUninitialize();
-    StopNativeGlassHost();
     StopMaterialBackend();
     CloseHandle(hMutex);
     return static_cast<int>(msg.wParam);

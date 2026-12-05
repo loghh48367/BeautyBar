@@ -4,14 +4,14 @@
 ![Language](https://img.shields.io/badge/Language-C%2B%2B17-00599C)
 ![License](https://img.shields.io/badge/License-MIT-10B981)
 
-一款纯绿色单文件、零进程注入的 Windows 任务栏 **Dock 悬浮胶囊美化工具**。保留系统原生材质与交互体验，同时让任务栏空白区域完全透明。
+BeautyBar 将 Windows 任务栏的应用区和托盘区裁成独立的悬浮 Dock。图标和时钟沿用系统控件，两个区域之间可以透出壁纸或下方窗口。
 <img width="2878" height="1798" alt="image" src="https://github.com/user-attachments/assets/717379b0-4871-40b8-a468-1e1d8af7c1a2" />
 
 ---
 
 ## 核心特性
 
-- **纯绿色单文件**：静态编译输出单个 `BeautyBar.exe`（约 370 KB），正常运行时使用 Windows 系统组件，不向 `explorer.exe` 注入代码。
+- **Dock 材质**：右键 BeautyBar 托盘图标，使用“Dock 材质”切换外观，或直接开关“点击空白处打开任务视图”。v0.1.4 新增“凝露玻璃”，在圆角左上和右下形成方向性高光，并根据 Dock 附近的背景亮度调整系统图标下方的底色。便携运行时请将随附的 `ExplorerTAP.dll` 与 `BeautyBar.exe` 放在同一目录。
 - **Dock 悬浮胶囊与抗锯齿圆角**：应用区四角 `8px` 抗锯齿圆角悬浮；右侧系统托盘区左侧双圆角、右侧紧贴屏幕边缘，独立防抖。
 - **透明空白区点击打开任务视图**：应用区与系统托盘之间的空白区域完全透明显示壁纸/底层窗口；左键点击透明空白区域即可打开 Windows 任务视图（`Win + Tab`），自动排除 Dock 本体、上下留白条及任何遮挡浮窗。
 - **跟随 Windows 任务栏布局变化的分场景动画**：
@@ -26,7 +26,7 @@
 
 ## 下载与安装
 
-从 [BeautyBar v0.1.3](https://github.com/loghh48367/BeautyBar/releases/tag/v0.1.3) 获取 Windows x64 安装包或便携版。安装版可选择仅为我安装或为所有用户安装，并提供开始菜单入口。便携版解压到可写目录后双击 `BeautyBar.exe` 即可使用。查看 [安装、升级与卸载](INSTALL.md)。
+从 [BeautyBar v0.1.4](https://github.com/loghh48367/BeautyBar/releases/tag/v0.1.4) 获取 Windows x64 安装包或便携版。安装版可选择仅为我安装或为所有用户安装，并提供开始菜单入口。便携版解压到可写目录后双击 `BeautyBar.exe` 即可使用。查看 [安装、升级与卸载](INSTALL.md)。
 
 如遇到兼容性问题，可提交 [Issue](https://github.com/loghh48367/BeautyBar/issues)，附上 Windows 版本、任务栏布局、显示缩放和复现步骤。
 
